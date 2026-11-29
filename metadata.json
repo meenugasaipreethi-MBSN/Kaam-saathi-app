@@ -1,0 +1,6 @@
+{
+  "name": "Kaam Saathi",
+  "description": "కామ్ సాథి — మీ పని. మీ కూలి. మీ సాథి. రోజువారీ కూలీ కార్మికుల కోసం తెలుగు వాయిస్-ఫస్ట్ పని మరియు కూలి సహాయకుడు.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
