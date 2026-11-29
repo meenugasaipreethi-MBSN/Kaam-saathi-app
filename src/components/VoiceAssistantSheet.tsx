@@ -276,12 +276,11 @@ export function VoiceAssistantSheet({
   const speechRecRef = useRef<BrowserSpeechRecognition | null>(null);
   const speechTranscriptAccRef = useRef<string>('');
   const speechFinalizedRef = useRef<boolean>(false);
-  const autoStopTimerRef = useRef<number | null>(null);
   const trailingStopTimerRef = useRef<number | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
   const levelRafRef = useRef<number | null>(null);
   const recordingPurposeRef = useRef<'record' | 'confirm'>('record');
-  const preferBrowserSpeechRef = useRef<boolean>(false);
+  const isStartingCaptureRef = useRef<boolean>(false);
   const partialIncompleteRecordRef = useRef<Record<string, unknown> | null>(
     null
   );
@@ -289,10 +288,6 @@ export function VoiceAssistantSheet({
   const lastDisplayedReplyRef = useRef<string>('');
 
   const cleanupRecordingResources = useCallback(() => {
-    if (autoStopTimerRef.current !== null) {
-      window.clearTimeout(autoStopTimerRef.current);
-      autoStopTimerRef.current = null;
-    }
     if (trailingStopTimerRef.current !== null) {
       window.clearTimeout(trailingStopTimerRef.current);
       trailingStopTimerRef.current = null;
@@ -390,6 +385,16 @@ export function VoiceAssistantSheet({
       onSpeak(message);
     },
     [onSpeak]
+  );
+
+  const showGentleRetryPrompt = useCallback(
+    (message: string, targetStep: 'ready' | 'confirm' = 'ready') => {
+      setIsWarningNotice(false);
+      lastDisplayedReplyRef.current = message;
+      setAssistantReplyText(message);
+      setStep(targetStep);
+    },
+    []
   );
 
   useEffect(() => {
@@ -559,6 +564,14 @@ export function VoiceAssistantSheet({
       }
 
       if (result.status === 'unclear') {
+        const hasCapturedSpeech = Boolean(result.transcript?.trim());
+        if (!hasCapturedSpeech) {
+          showGentleRetryPrompt(
+            'మీ మాట ఇంకా వినిపించలేదు. మైక్ నొక్కి మీ సహజమైన గొంతుతో మళ్ళీ చెప్పండి.',
+            'ready'
+          );
+          return;
+        }
         setStep('ready');
         speakAndDisplay(
           pickNonRepeatingUnclearPrompt(result.clarificationPromptTelugu),
@@ -854,6 +867,7 @@ export function VoiceAssistantSheet({
       onSpeak,
       onClose,
       speakAndDisplay,
+      showGentleRetryPrompt,
       pickNonRepeatingUnclearPrompt,
       workRecords,
       wageRecords,
@@ -886,41 +900,14 @@ export function VoiceAssistantSheet({
           | (VoiceWorkParseResult & { error?: string })
           | null;
 
-        const speechWin = window as unknown as {
-          SpeechRecognition?: SpeechRecognitionCtor;
-          webkitSpeechRecognition?: SpeechRecognitionCtor;
-        };
-        const hasNativeSpeech = Boolean(
-          speechWin.SpeechRecognition || speechWin.webkitSpeechRecognition
-        );
-
         if (!response.ok || !payload) {
-          if (
-            hasNativeSpeech &&
-            (response.status === 429 ||
-              response.status === 502 ||
-              response.status === 503)
-          ) {
-            preferBrowserSpeechRef.current = true;
-          }
           setStep(purpose === 'confirm' ? 'confirm' : 'ready');
           speakAndDisplay(
-            hasNativeSpeech && response.status === 429
-              ? 'ఇప్పుడు ఫోన్ మైక్ గుర్తింపుతో మళ్ళీ ప్రయత్నించండి — మైక్ నొక్కి మాట్లాడండి.'
-              : payload?.error ||
-                  'మీ మాట అర్థం చేసుకోవడంలో సమస్య వచ్చింది. దయచేసి మళ్ళీ చెప్పండి.',
+            payload?.error ||
+              'మీ మాట అర్థం చేసుకోవడంలో సమస్య వచ్చింది. దయచేసి మళ్ళీ చెప్పండి.',
             true
           );
           return;
-        }
-
-        // If server STT got zero words from MediaRecorder audio, switch to native phone SpeechRecognition for next tap
-        if (
-          payload.status === 'unclear' &&
-          !payload.transcript &&
-          hasNativeSpeech
-        ) {
-          preferBrowserSpeechRef.current = true;
         }
 
         handleParseResult(payload, purpose);
@@ -986,10 +973,6 @@ export function VoiceAssistantSheet({
 
   const stopRecordingAndProcess = useCallback(() => {
     unlockMobileAudio();
-    if (autoStopTimerRef.current !== null) {
-      window.clearTimeout(autoStopTimerRef.current);
-      autoStopTimerRef.current = null;
-    }
 
     if (trailingStopTimerRef.current !== null) {
       return;
@@ -1007,13 +990,16 @@ export function VoiceAssistantSheet({
           mediaRecorderRef.current.state !== 'inactive'
         ) {
           try {
-            mediaRecorderRef.current.requestData();
+            mediaRecorderRef.current.stop();
           } catch {
-            // Ignore requestData errors on browsers that don't support it
+            cleanupRecordingResources();
+            showGentleRetryPrompt(
+              'మాట రికార్డ్ ఆపడంలో చిన్న సమస్య వచ్చింది. మళ్ళీ మైక్ నొక్కి ప్రయత్నించండి.',
+              recordingPurposeRef.current === 'confirm' ? 'confirm' : 'ready'
+            );
           }
-          mediaRecorderRef.current.stop();
         }
-      }, 260);
+      }, 240);
       return;
     }
 
@@ -1028,272 +1014,312 @@ export function VoiceAssistantSheet({
         }
       }, 220);
     }
-  }, []);
+  }, [cleanupRecordingResources, showGentleRetryPrompt]);
 
   const startVoiceCapture = useCallback(
     async (purpose: 'record' | 'confirm') => {
-      unlockMobileAudio();
-      stopSpeaking();
-      cleanupRecordingResources();
-      setRecordingPurpose(purpose);
-      recordingPurposeRef.current = purpose;
-      setIsWarningNotice(false);
+      if (isStartingCaptureRef.current) {
+        return;
+      }
+      isStartingCaptureRef.current = true;
 
-      if (
-        !preferBrowserSpeechRef.current &&
-        typeof navigator !== 'undefined' &&
-        navigator.mediaDevices?.getUserMedia &&
-        typeof MediaRecorder !== 'undefined'
-      ) {
-        try {
-          let stream: MediaStream;
+      try {
+        stopSpeaking();
+        cleanupRecordingResources();
+        setRecordingPurpose(purpose);
+        recordingPurposeRef.current = purpose;
+        setIsWarningNotice(false);
+
+        const retryStep: 'ready' | 'confirm' =
+          purpose === 'confirm' ? 'confirm' : 'ready';
+
+        const canUseMediaRecorder =
+          typeof navigator !== 'undefined' &&
+          Boolean(navigator.mediaDevices?.getUserMedia) &&
+          typeof MediaRecorder !== 'undefined';
+
+        if (canUseMediaRecorder) {
+          let stream: MediaStream | null = null;
+          let mediaRecorderSupported = true;
+
           try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-                channelCount: 1,
-              },
-            });
-          } catch {
-            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-          }
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true,
+                  channelCount: 1,
+                },
+              });
+            } catch (constraintErr: unknown) {
+              const errName =
+                (constraintErr as { name?: string })?.name || '';
+              if (
+                errName === 'NotAllowedError' ||
+                errName === 'PermissionDeniedError'
+              ) {
+                throw constraintErr;
+              }
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: true,
+              });
+            }
 
-          mediaStreamRef.current = stream;
+            mediaStreamRef.current = stream;
 
-          // Live microphone volume monitor so mobile workers see active input
-          try {
-            const AudioCtx =
-              window.AudioContext ||
-              (window as unknown as { webkitAudioContext?: typeof AudioContext })
-                .webkitAudioContext;
-            if (AudioCtx) {
-              const ctx = new AudioCtx();
-              audioContextRef.current = ctx;
-              const source = ctx.createMediaStreamSource(stream);
-              const analyser = ctx.createAnalyser();
-              analyser.fftSize = 256;
-              source.connect(analyser);
-              const dataArr = new Uint8Array(analyser.frequencyBinCount);
-              let lastMeterTs = 0;
-              const updateMeter = (ts: number) => {
-                if (ts - lastMeterTs > 75) {
-                  lastMeterTs = ts;
-                  analyser.getByteTimeDomainData(dataArr);
-                  let peak = 0;
-                  for (let i = 0; i < dataArr.length; i += 1) {
-                    const diff = Math.abs(dataArr[i] - 128) / 128;
-                    if (diff > peak) peak = diff;
+            const mimeType = pickSupportedAudioMimeType();
+            let recorder: MediaRecorder;
+            try {
+              recorder = mimeType
+                ? new MediaRecorder(stream, { mimeType })
+                : new MediaRecorder(stream);
+            } catch {
+              recorder = new MediaRecorder(stream);
+            }
+
+            audioChunksRef.current = [];
+            recordingStartTimeRef.current = Date.now();
+
+            recorder.ondataavailable = (event: BlobEvent) => {
+              if (event.data && event.data.size > 0) {
+                audioChunksRef.current.push(event.data);
+              }
+            };
+
+            recorder.onerror = () => {
+              cleanupRecordingResources();
+              showGentleRetryPrompt(
+                'మైక్రోఫోన్ రికార్డింగ్ నిలిచిపోయింది. మైక్ నొక్కి మళ్ళీ మాట్లాడండి.',
+                retryStep
+              );
+            };
+
+            recorder.onstop = () => {
+              const elapsedMs = Date.now() - recordingStartTimeRef.current;
+              const rawMime =
+                recorder.mimeType ||
+                mimeType ||
+                audioChunksRef.current[0]?.type ||
+                '';
+              const normalizedMime = rawMime
+                .toLowerCase()
+                .startsWith('video/webm')
+                ? rawMime.replace(/^video\/webm/i, 'audio/webm')
+                : rawMime;
+              const recordedMime = normalizedMime || 'audio/webm';
+              const blob = new Blob(
+                audioChunksRef.current,
+                normalizedMime ? { type: normalizedMime } : undefined
+              );
+              cleanupRecordingResources();
+
+              // Empty or accidental instant tap: stay open cleanly with gentle retry prompt (no error TTS)
+              if (elapsedMs < 200 || blob.size < 200) {
+                showGentleRetryPrompt(
+                  'మాట ఇంకా రికార్డ్ కాలేదు. మైక్ నొక్కి మాట్లాడిన తర్వాత "మాట్లాడటం అయింది" బటన్ నొక్కండి.',
+                  retryStep
+                );
+                return;
+              }
+
+              void submitRecordedAudio(blob, recordedMime, purpose);
+            };
+
+            mediaRecorderRef.current = recorder;
+            recorder.start();
+            setStep('recording');
+
+            // Attach optional live volume meter after recorder starts cleanly
+            try {
+              const AudioCtx =
+                window.AudioContext ||
+                (
+                  window as unknown as {
+                    webkitAudioContext?: typeof AudioContext;
                   }
-                  setAudioLevel(Math.min(1, peak * 2.4));
-                }
+                ).webkitAudioContext;
+              if (AudioCtx) {
+                const ctx = new AudioCtx();
+                audioContextRef.current = ctx;
+                const source = ctx.createMediaStreamSource(stream);
+                const analyser = ctx.createAnalyser();
+                analyser.fftSize = 256;
+                source.connect(analyser);
+                const dataArr = new Uint8Array(analyser.frequencyBinCount);
+                let lastMeterTs = 0;
+                const updateMeter = (ts: number) => {
+                  if (ts - lastMeterTs > 75) {
+                    lastMeterTs = ts;
+                    analyser.getByteTimeDomainData(dataArr);
+                    let peak = 0;
+                    for (let i = 0; i < dataArr.length; i += 1) {
+                      const diff = Math.abs(dataArr[i] - 128) / 128;
+                      if (diff > peak) peak = diff;
+                    }
+                    setAudioLevel(Math.min(1, peak * 2.4));
+                  }
+                  levelRafRef.current = window.requestAnimationFrame(updateMeter);
+                };
                 levelRafRef.current = window.requestAnimationFrame(updateMeter);
-              };
-              levelRafRef.current = window.requestAnimationFrame(updateMeter);
+              }
+            } catch {
+              // Optional visual meter; ignore if unsupported
             }
-          } catch {
-            // Optional visual meter; ignore if unsupported
-          }
 
-          const mimeType = pickSupportedAudioMimeType();
-          let recorder: MediaRecorder;
-          try {
-            recorder = mimeType
-              ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 64000 })
-              : new MediaRecorder(stream, { audioBitsPerSecond: 64000 });
-          } catch {
-            recorder = mimeType
-              ? new MediaRecorder(stream, { mimeType })
-              : new MediaRecorder(stream);
-          }
-
-          audioChunksRef.current = [];
-          recordingStartTimeRef.current = Date.now();
-
-          recorder.ondataavailable = (event: BlobEvent) => {
-            if (event.data && event.data.size > 0) {
-              audioChunksRef.current.push(event.data);
-            }
-          };
-
-          recorder.onstop = () => {
-            const elapsedMs = Date.now() - recordingStartTimeRef.current;
-            const rawMime =
-              recorder.mimeType ||
-              mimeType ||
-              audioChunksRef.current[0]?.type ||
-              '';
-            const normalizedMime = rawMime.toLowerCase().startsWith('video/webm')
-              ? rawMime.replace(/^video\/webm/i, 'audio/webm')
-              : rawMime;
-            const recordedMime = normalizedMime || 'audio/webm';
-            const blob = new Blob(
-              audioChunksRef.current,
-              normalizedMime ? { type: normalizedMime } : undefined
-            );
+            return;
+          } catch (captureErr: unknown) {
+            await releaseMicTracks();
             cleanupRecordingResources();
 
-            // Accept fast speech and crisp short confirmations (>=180ms, >=200 bytes)
-            if (elapsedMs < 180 || blob.size < 200) {
-              setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-              speakAndDisplay(
-                pickNonRepeatingUnclearPrompt(
-                  'మీ మాట చాలా తక్కువ సేపు వినిపించింది. మైక్ నొక్కి మీ మాట పూర్తిగా చెప్పాక ఆపండి బటన్ నొక్కండి.'
-                ),
-                true
+            const errName = (captureErr as { name?: string })?.name || '';
+            if (
+              errName === 'NotAllowedError' ||
+              errName === 'PermissionDeniedError'
+            ) {
+              showGentleRetryPrompt(
+                'ఫోన్ సెట్టింగ్స్‌లో మైక్రోఫోన్ అనుమతి ఆన్ చేసి మళ్ళీ మైక్ నొక్కండి.',
+                retryStep
               );
               return;
             }
+            mediaRecorderSupported = false;
+          }
 
-            void submitRecordedAudio(blob, recordedMime, purpose);
-          };
-
-          mediaRecorderRef.current = recorder;
-          recorder.start(250);
-          setStep('recording');
-
-          autoStopTimerRef.current = window.setTimeout(() => {
-            stopRecordingAndProcess();
-          }, 25000);
-          return;
-        } catch {
-          await releaseMicTracks();
-          cleanupRecordingResources();
+          if (mediaRecorderSupported) {
+            return;
+          }
         }
-      }
 
-      // Ensure all getUserMedia tracks & AudioContext locks are fully released before starting SpeechRecognition
-      await releaseMicTracks();
+        // Only run SpeechRecognition when MediaRecorder is unavailable, after releasing all mic tracks
+        await releaseMicTracks();
 
-      const speechWindow = window as unknown as {
-        SpeechRecognition?: SpeechRecognitionCtor;
-        webkitSpeechRecognition?: SpeechRecognitionCtor;
-      };
-      const RecognitionCtor =
-        speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
+        const speechWindow = window as unknown as {
+          SpeechRecognition?: SpeechRecognitionCtor;
+          webkitSpeechRecognition?: SpeechRecognitionCtor;
+        };
+        const RecognitionCtor =
+          speechWindow.SpeechRecognition || speechWindow.webkitSpeechRecognition;
 
-      if (RecognitionCtor) {
-        try {
-          const isMobileDevice =
-            typeof navigator !== 'undefined' &&
-            /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-          const rec = new RecognitionCtor();
-          rec.lang = 'te-IN';
-          // Android Chrome duplicates phrases with continuous=true; single-utterance mode is rock-solid on mobile
-          rec.continuous = !isMobileDevice;
-          rec.interimResults = true;
-          rec.maxAlternatives = 1;
-          speechTranscriptAccRef.current = '';
-          speechFinalizedRef.current = false;
-          const finalizedChunks: string[] = [];
+        if (RecognitionCtor) {
+          try {
+            const isMobileDevice =
+              typeof navigator !== 'undefined' &&
+              /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+            const rec = new RecognitionCtor();
+            rec.lang = 'te-IN';
+            rec.continuous = !isMobileDevice;
+            rec.interimResults = true;
+            rec.maxAlternatives = 1;
+            speechTranscriptAccRef.current = '';
+            speechFinalizedRef.current = false;
+            const finalizedChunks: string[] = [];
 
-          rec.onresult = (event) => {
-            let interim = '';
-            const startIdx =
-              typeof event.resultIndex === 'number' ? event.resultIndex : 0;
+            rec.onresult = (event) => {
+              let interim = '';
+              const startIdx =
+                typeof event.resultIndex === 'number' ? event.resultIndex : 0;
 
-            if (isMobileDevice) {
-              const latestSegs: string[] = [];
-              for (let i = 0; i < event.results.length; i += 1) {
-                const seg = event.results[i]?.[0]?.transcript?.trim();
-                if (seg) latestSegs.push(seg);
+              if (isMobileDevice) {
+                const latestSegs: string[] = [];
+                for (let i = 0; i < event.results.length; i += 1) {
+                  const seg = event.results[i]?.[0]?.transcript?.trim();
+                  if (seg) latestSegs.push(seg);
+                }
+                const combined = latestSegs[latestSegs.length - 1] || '';
+                if (combined) {
+                  speechTranscriptAccRef.current = combined;
+                  setLiveTranscriptPreview(combined);
+                }
+                return;
               }
-              const combined = latestSegs[latestSegs.length - 1] || '';
+
+              for (let i = startIdx; i < event.results.length; i += 1) {
+                const res = event.results[i];
+                const seg = res?.[0]?.transcript?.trim();
+                if (!seg) continue;
+                if (res.isFinal) {
+                  if (finalizedChunks[finalizedChunks.length - 1] !== seg) {
+                    finalizedChunks.push(seg);
+                  }
+                } else {
+                  interim = seg;
+                }
+              }
+              const combined = [...finalizedChunks, interim]
+                .filter(Boolean)
+                .join(' ')
+                .trim();
               if (combined) {
                 speechTranscriptAccRef.current = combined;
                 setLiveTranscriptPreview(combined);
               }
-              return;
-            }
+            };
 
-            for (let i = startIdx; i < event.results.length; i += 1) {
-              const res = event.results[i];
-              const seg = res?.[0]?.transcript?.trim();
-              if (!seg) continue;
-              if (res.isFinal) {
-                if (finalizedChunks[finalizedChunks.length - 1] !== seg) {
-                  finalizedChunks.push(seg);
-                }
-              } else {
-                interim = seg;
+            rec.onerror = (ev) => {
+              const acc = speechTranscriptAccRef.current.trim();
+              if (ev?.error === 'no-speech' && acc) {
+                return;
               }
-            }
-            const combined = [...finalizedChunks, interim]
-              .filter(Boolean)
-              .join(' ')
-              .trim();
-            if (combined) {
-              speechTranscriptAccRef.current = combined;
-              setLiveTranscriptPreview(combined);
-            }
-          };
-
-          rec.onerror = (ev) => {
-            const acc = speechTranscriptAccRef.current.trim();
-            if (ev?.error === 'no-speech' && acc) {
-              return;
-            }
-            if (speechFinalizedRef.current) return;
-            speechFinalizedRef.current = true;
-            cleanupRecordingResources();
-            if (acc) {
-              void submitTranscriptText(acc, purpose);
-              return;
-            }
-            if (
-              ev?.error === 'not-allowed' ||
-              ev?.error === 'service-not-allowed'
-            ) {
-              setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-              speakAndDisplay(
-                'ఫోన్ సెట్టింగ్స్‌లో మైక్రోఫోన్ అనుమతి ఆన్ చేసి మళ్ళీ ప్రయత్నించండి.',
-                true
+              if (speechFinalizedRef.current) return;
+              speechFinalizedRef.current = true;
+              cleanupRecordingResources();
+              if (acc) {
+                void submitTranscriptText(acc, purpose);
+                return;
+              }
+              if (
+                ev?.error === 'not-allowed' ||
+                ev?.error === 'service-not-allowed'
+              ) {
+                showGentleRetryPrompt(
+                  'ఫోన్ సెట్టింగ్స్‌లో మైక్రోఫోన్ అనుమతి ఆన్ చేసి మళ్ళీ ప్రయత్నించండి.',
+                  retryStep
+                );
+                return;
+              }
+              showGentleRetryPrompt(
+                'మీ మాట వినిపించలేదు. మైక్ నొక్కి మళ్ళీ మాట్లాడండి.',
+                retryStep
               );
-              return;
-            }
-            setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-            speakAndDisplay(pickNonRepeatingUnclearPrompt(), true);
-          };
+            };
 
-          rec.onend = () => {
-            if (speechFinalizedRef.current) return;
-            speechFinalizedRef.current = true;
-            const acc = speechTranscriptAccRef.current.trim();
+            rec.onend = () => {
+              if (speechFinalizedRef.current) return;
+              speechFinalizedRef.current = true;
+              const acc = speechTranscriptAccRef.current.trim();
+              cleanupRecordingResources();
+              if (acc) {
+                void submitTranscriptText(acc, purpose);
+              } else {
+                showGentleRetryPrompt(
+                  'మీ మాట వినిపించలేదు. మైక్ నొక్కి మళ్ళీ మాట్లాడండి.',
+                  retryStep
+                );
+              }
+            };
+
+            speechRecRef.current = rec;
+            rec.start();
+            setStep('recording');
+            return;
+          } catch {
             cleanupRecordingResources();
-            if (acc) {
-              void submitTranscriptText(acc, purpose);
-            } else {
-              setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-              speakAndDisplay(pickNonRepeatingUnclearPrompt(), true);
-            }
-          };
-
-          speechRecRef.current = rec;
-          rec.start();
-          setStep('recording');
-
-          autoStopTimerRef.current = window.setTimeout(() => {
-            stopRecordingAndProcess();
-          }, 25000);
-          return;
-        } catch {
-          cleanupRecordingResources();
+          }
         }
-      }
 
-      setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-      speakAndDisplay(
-        'మీ ఫోన్ లేదా బ్రౌజర్‌లో మైక్రోఫోన్ అందుబాటులో లేదు. దయచేసి మైక్ అనుమతి ఇవ్వండి.',
-        true
-      );
+        showGentleRetryPrompt(
+          'మీ ఫోన్ లేదా బ్రౌజర్‌లో మైక్రోఫోన్ అందుబాటులో లేదు. దయచేసి మైక్ అనుమతి ఇవ్వండి.',
+          retryStep
+        );
+      } finally {
+        isStartingCaptureRef.current = false;
+      }
     },
     [
       cleanupRecordingResources,
-      pickNonRepeatingUnclearPrompt,
       releaseMicTracks,
-      speakAndDisplay,
-      stopRecordingAndProcess,
+      showGentleRetryPrompt,
       submitRecordedAudio,
       submitTranscriptText,
     ]
