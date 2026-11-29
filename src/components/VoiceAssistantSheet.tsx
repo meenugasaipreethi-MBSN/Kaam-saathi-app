@@ -205,13 +205,11 @@ function buildPaymentConfirmationSpeech(
 
 function pickSupportedAudioMimeType(): string {
   if (typeof MediaRecorder === 'undefined') return '';
+  if (typeof MediaRecorder.isTypeSupported !== 'function') return '';
   const candidates = [
     'audio/webm;codecs=opus',
     'audio/webm',
-    'audio/mp4;codecs=mp4a.40.2',
     'audio/mp4',
-    'audio/ogg;codecs=opus',
-    'audio/wav',
   ];
   for (const mime of candidates) {
     if (MediaRecorder.isTypeSupported(mime)) {
@@ -343,6 +341,37 @@ export function VoiceAssistantSheet({
     speechTranscriptAccRef.current = '';
     speechFinalizedRef.current = false;
     audioChunksRef.current = [];
+  }, []);
+
+  const releaseMicTracks = useCallback(async () => {
+    let hadActiveHardware = false;
+    if (levelRafRef.current !== null) {
+      window.cancelAnimationFrame(levelRafRef.current);
+      levelRafRef.current = null;
+    }
+    if (audioContextRef.current) {
+      hadActiveHardware = true;
+      try {
+        await audioContextRef.current.close();
+      } catch {
+        // Ignore AudioContext close errors
+      }
+      audioContextRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      hadActiveHardware = true;
+      mediaStreamRef.current.getTracks().forEach((track) => {
+        try {
+          track.stop();
+        } catch {
+          // Ignore track stop errors
+        }
+      });
+      mediaStreamRef.current = null;
+    }
+    if (hadActiveHardware) {
+      await new Promise((resolve) => window.setTimeout(resolve, 120));
+    }
   }, []);
 
   const clearPendingDrafts = useCallback(() => {
@@ -1090,10 +1119,19 @@ export function VoiceAssistantSheet({
 
           recorder.onstop = () => {
             const elapsedMs = Date.now() - recordingStartTimeRef.current;
-            const recordedMime = recorder.mimeType || mimeType || 'audio/webm';
-            const blob = new Blob(audioChunksRef.current, {
-              type: recordedMime,
-            });
+            const rawMime =
+              recorder.mimeType ||
+              mimeType ||
+              audioChunksRef.current[0]?.type ||
+              '';
+            const normalizedMime = rawMime.toLowerCase().startsWith('video/webm')
+              ? rawMime.replace(/^video\/webm/i, 'audio/webm')
+              : rawMime;
+            const recordedMime = normalizedMime || 'audio/webm';
+            const blob = new Blob(
+              audioChunksRef.current,
+              normalizedMime ? { type: normalizedMime } : undefined
+            );
             cleanupRecordingResources();
 
             // Accept fast speech and crisp short confirmations (>=180ms, >=200 bytes)
@@ -1120,9 +1158,13 @@ export function VoiceAssistantSheet({
           }, 25000);
           return;
         } catch {
+          await releaseMicTracks();
           cleanupRecordingResources();
         }
       }
+
+      // Ensure all getUserMedia tracks & AudioContext locks are fully released before starting SpeechRecognition
+      await releaseMicTracks();
 
       const speechWindow = window as unknown as {
         SpeechRecognition?: SpeechRecognitionCtor;
@@ -1249,6 +1291,7 @@ export function VoiceAssistantSheet({
     [
       cleanupRecordingResources,
       pickNonRepeatingUnclearPrompt,
+      releaseMicTracks,
       speakAndDisplay,
       stopRecordingAndProcess,
       submitRecordedAudio,

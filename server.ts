@@ -4,7 +4,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import {
   fallbackExtractTeluguTranscript,
   normalizeTeluguDigits,
@@ -138,7 +138,7 @@ function mergeByIdNonDestructive<
   return Array.from(byId.values());
 }
 
-const TTS_MODELS = ['gemini-3.8-flash-lite-tts', 'gemini-3.8-flash-tts'] as const;
+const TTS_MODELS = ['gemini-2.5-flash-preview-tts'] as const;
 const TTS_CACHE_DIR = '/tmp/kaam-saathi-tts-cache';
 const MAX_MEMORY_TTS_CACHE = 80;
 
@@ -218,11 +218,46 @@ function extractRetryDelayMs(err: unknown): number {
   return 10 * 60 * 1000;
 }
 
+function wrapPcmAsWavBase64(pcmBase64: string, sampleRate: number = 24000): string {
+  const pcmBuffer = Buffer.from(pcmBase64, 'base64');
+  // Already has a RIFF/WAVE header
+  if (
+    pcmBuffer.length >= 12 &&
+    pcmBuffer.toString('ascii', 0, 4) === 'RIFF' &&
+    pcmBuffer.toString('ascii', 8, 12) === 'WAVE'
+  ) {
+    return pcmBase64;
+  }
+
+  const numChannels = 1;
+  const bitsPerSample = 16;
+  const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write('RIFF', 0);
+  header.writeUInt32LE(36 + pcmBuffer.length, 4);
+  header.write('WAVE', 8);
+  header.write('fmt ', 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write('data', 36);
+  header.writeUInt32LE(pcmBuffer.length, 40);
+
+  return Buffer.concat([header, pcmBuffer]).toString('base64');
+}
+
 async function generateTeluguSpeechAudio(
   rawText: string
 ): Promise<CachedTtsAudio> {
   const now = Date.now();
   let lastError: unknown = null;
+
+  const styledPrompt = `Speak warmly, patiently, and clearly in natural everyday rural Telugu (female voice, unhurried pace with gentle pauses; pronounce every number, date, village, and person name in Telugu only):\n${rawText}`;
 
   for (const model of TTS_MODELS) {
     const blockedUntil = modelCooldownUntil.get(model) ?? 0;
@@ -231,42 +266,55 @@ async function generateTeluguSpeechAudio(
     }
 
     try {
-      const response = await ai.models.generateContent({
-        model,
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                text: rawText,
-                speechMetadata: {
-                  style:
-                    'Warm, friendly, patient rural Telugu female assistant speaking exclusively in natural everyday Telugu at a comfortable, unhurried pace with clear pauses. Never speak English words or English numbers. Pronounce every number, date, year, rupee amount, village name, and person name naturally in Telugu.',
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: styledPrompt }],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: 'Kore',
                 },
-              },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: {
-                voiceName: 'Kore',
               },
             },
           },
-        },
-      });
+        }),
+        20000,
+        model
+      );
 
       const inlineData =
         response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
       const base64Audio = inlineData?.data;
 
       if (base64Audio) {
+        const rawMime = (inlineData?.mimeType || '').toLowerCase();
+        const isPlayableCompressedOrWav =
+          rawMime.includes('audio/wav') ||
+          rawMime.includes('audio/x-wav') ||
+          rawMime.includes('audio/mpeg') ||
+          rawMime.includes('audio/mp3') ||
+          rawMime.includes('audio/ogg');
+
+        if (isPlayableCompressedOrWav) {
+          return {
+            audioBase64: base64Audio,
+            mimeType: inlineData?.mimeType || 'audio/wav',
+          };
+        }
+
+        const rateMatch = rawMime.match(/rate=(\d+)/);
+        const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
         return {
-          audioBase64: base64Audio,
-          mimeType: inlineData?.mimeType || 'audio/wav',
+          audioBase64: wrapPcmAsWavBase64(base64Audio, sampleRate),
+          mimeType: 'audio/wav',
         };
       }
       lastError = new Error('Empty audio payload from TTS model');
@@ -448,11 +496,7 @@ async function transcribeTeluguAudio(
   mimeType: string
 ): Promise<string> {
   const cleanMimeType = normalizeAudioMimeType(mimeType);
-  const sttModels = [
-    'gemini-3.5-transcribe',
-    'gemini-3.1-flash-lite',
-    'gemini-4-hydrogen',
-  ] as const;
+  const sttModels = ['gemini-2.5-flash'] as const;
 
   const sttPrompt =
     'Transcribe the spoken Telugu audio faithfully into Telugu script. The speaker may be using a mobile phone microphone in a rural or outdoor setting with background noise, soft volume, fast speech, natural pauses, or Telangana, Rayalaseema, or Coastal Andhra accents (e.g., ఇయ్యాల, ఇవాళ, ఇచ్చిండు, ఇచ్చింది, పైసలు, దినం, ఆరొందలు, మూడొందలు, అడ్వాన్స్). Capture every spoken word from start to end, preserving employer names, village names, dates, work types, and rupee numbers. Transcribe whatever audible speech is present rather than dropping quiet or fast words. Output ONLY the transcript text with no explanation. Return an empty string ONLY if the audio is completely silent.';
@@ -484,6 +528,9 @@ async function transcribeTeluguAudio(
                 text: sttPrompt,
               },
             ],
+          },
+          config: {
+            thinkingConfig: { thinkingBudget: 0 },
           },
         }),
         20000,
@@ -523,7 +570,7 @@ async function classifyConfirmationWithGemini(
   if (quick) return quick;
 
   const response = await generateWithModelFallback(
-    ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+    ['gemini-2.5-flash'],
     (model) => ({
       model,
       contents: `The user was asked in Telugu whether to save their extracted record ("ఈ వివరాలు నమోదు చేయనా?").
@@ -534,9 +581,7 @@ Classify their intent strictly:
 - "cancel": they said రద్దు చేయి / వద్దు / ఆపు / cancel recording
 - "unknown": unclear or unrelated speech.`,
       config: {
-        ...(model === 'gemini-4-hydrogen'
-          ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-          : {}),
+        thinkingConfig: { thinkingBudget: 0 },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -686,14 +731,12 @@ NEVER guess or invent missing dates, employer names, or rupee amounts! If not sp
   let parsed: FallbackExtractedVoiceJson = {};
   try {
     const response = await generateWithModelFallback(
-      ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
+      ['gemini-2.5-flash'],
       (model) => ({
         model,
         contents: prompt,
         config: {
-          ...(model === 'gemini-4-hydrogen'
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
+          thinkingConfig: { thinkingBudget: 0 },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1054,9 +1097,8 @@ NEVER guess or invent missing dates, employer names, or rupee amounts! If not sp
   };
 }
 
-async function startServer() {
-  const app = express();
-  app.use(express.json({ limit: '10mb' }));
+const app = express();
+app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
@@ -1393,6 +1435,7 @@ async function startServer() {
     }
   });
 
+async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1439,7 +1482,11 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start Kaam Saathi server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start Kaam Saathi server:', err);
+    process.exit(1);
+  });
+}
+
+export default app;
