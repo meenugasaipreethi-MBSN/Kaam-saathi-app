@@ -428,8 +428,19 @@ function normalizeAudioMimeType(mimeType: string): string {
   if (!base) return 'audio/webm';
   if (base === 'video/webm') return 'audio/webm';
   if (base === 'audio/x-wav' || base === 'audio/wave') return 'audio/wav';
-  if (base === 'audio/x-m4a' || base === 'audio/m4a') return 'audio/mp4';
+  if (base === 'audio/x-m4a' || base === 'audio/m4a' || base === 'video/mp4') {
+    return 'audio/mp4';
+  }
+  if (base === 'audio/mp3' || base === 'audio/mpeg3') return 'audio/mpeg';
   return base;
+}
+
+function cleanTranscribedText(raw: string): string {
+  const cleaned = raw.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
+  if (!cleaned || /^[.\-_,!?\s।]+$/.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
 }
 
 async function transcribeTeluguAudio(
@@ -437,28 +448,72 @@ async function transcribeTeluguAudio(
   mimeType: string
 ): Promise<string> {
   const cleanMimeType = normalizeAudioMimeType(mimeType);
-  const response = await generateWithModelFallback(
-    ['gemini-3.5-transcribe', 'gemini-3.1-flash-lite', 'gemini-4-hydrogen'],
-    (model) => ({
-      model,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: cleanMimeType,
-              data: audioBase64,
-            },
-          },
-          {
-            text: 'Transcribe the spoken Telugu audio faithfully into natural Telugu script. The speaker may speak fast, pause naturally, use everyday rural expressions, or speak with Telangana, Rayalaseema, or Coastal Andhra accents (for example: ఇయ్యాల, ఇవాళ, ఇచ్చిండు, పైసలు, దినం, ఆరొందలు, మూడొందలు). Capture the complete sentence from the very first word to the very last word without cutting off endings. Preserve village names, employer names, dates, work types, and rupee numbers accurately. Output ONLY the Telugu transcript text without extra explanation. If there is only silence or unintelligible noise, return an empty string.',
-          },
-        ],
-      },
-    }),
-    20000
-  );
+  const sttModels = [
+    'gemini-3.5-transcribe',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+  ] as const;
 
-  return (response.text ?? '').trim();
+  const sttPrompt =
+    'Transcribe the spoken Telugu audio faithfully into Telugu script. The speaker may be using a mobile phone microphone in a rural or outdoor setting with background noise, soft volume, fast speech, natural pauses, or Telangana, Rayalaseema, or Coastal Andhra accents (e.g., ఇయ్యాల, ఇవాళ, ఇచ్చిండు, ఇచ్చింది, పైసలు, దినం, ఆరొందలు, మూడొందలు, అడ్వాన్స్). Capture every spoken word from start to end, preserving employer names, village names, dates, work types, and rupee numbers. Transcribe whatever audible speech is present rather than dropping quiet or fast words. Output ONLY the transcript text with no explanation. Return an empty string ONLY if the audio is completely silent.';
+
+  let lastError: unknown = null;
+  let allQuotaExhausted = true;
+  const now = Date.now();
+
+  for (let i = 0; i < sttModels.length; i += 1) {
+    const model = sttModels[i];
+    const cooldownUntil = modelCooldownUntil.get(model) ?? 0;
+    if (cooldownUntil > now && i < sttModels.length - 1) {
+      continue;
+    }
+
+    try {
+      const response = await withTimeout(
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: cleanMimeType,
+                  data: audioBase64,
+                },
+              },
+              {
+                text: sttPrompt,
+              },
+            ],
+          },
+        }),
+        20000,
+        model
+      );
+      allQuotaExhausted = false;
+      const candidate = cleanTranscribedText(response.text ?? '');
+      if (candidate) {
+        return candidate;
+      }
+      // Empty response from first STT model -> try next model before concluding unclear
+      continue;
+    } catch (error: unknown) {
+      lastError = error;
+      if (!isQuotaError(error)) {
+        allQuotaExhausted = false;
+      }
+      if (isFallbackableError(error)) {
+        modelCooldownUntil.set(model, Date.now() + 3 * 60 * 1000);
+        continue;
+      }
+      throw error;
+    }
+  }
+
+  if (allQuotaExhausted && lastError) {
+    throw lastError;
+  }
+
+  return '';
 }
 
 async function classifyConfirmationWithGemini(
@@ -759,6 +814,17 @@ NEVER guess or invent missing dates, employer names, or rupee amounts! If not sp
     };
   }
 
+  const ruleSupplements = runRuleBasedFallback();
+  if (!parsed.employerName?.trim() && ruleSupplements.employerName) {
+    parsed.employerName = ruleSupplements.employerName;
+  }
+  if (!parsed.dateLabel?.trim() && ruleSupplements.dateLabel) {
+    parsed.dateLabel = ruleSupplements.dateLabel;
+  }
+  if (!parsed.isoDate?.trim() && ruleSupplements.isoDate) {
+    parsed.isoDate = ruleSupplements.isoDate;
+  }
+
   const spokenFallbackAmount = parseTeluguSpokenMoney(cleaned);
   const geminiAmount =
     typeof parsed.wageAmount === 'number' &&
@@ -991,6 +1057,14 @@ NEVER guess or invent missing dates, employer names, or rupee amounts! If not sp
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      ok: true,
+      serverTimestamp: new Date().toISOString(),
+    });
+  });
 
   app.get('/api/records', (req, res) => {
     const workerId =

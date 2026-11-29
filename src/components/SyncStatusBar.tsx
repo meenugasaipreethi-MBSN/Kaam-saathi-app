@@ -22,7 +22,7 @@ export function SyncStatusBar({
     <section
       aria-label="తాజా సమాచారం మరియు సింక్ స్థితి"
       className={`rounded-2xl border p-3.5 md:px-5 md:py-3.5 flex flex-col gap-3 ${
-        isOffline || pendingSync
+        isOffline
           ? 'bg-amber-50/90 border-amber-700/25'
           : 'bg-white border-green-900/12'
       }`}
@@ -31,7 +31,7 @@ export function SyncStatusBar({
         <div className="flex items-start sm:items-center gap-2.5 min-w-0">
           <div
             className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-              isOffline || pendingSync
+              isOffline
                 ? 'bg-amber-100 text-amber-900'
                 : 'bg-green-50 text-green-800'
             }`}
@@ -63,18 +63,25 @@ export function SyncStatusBar({
             className={`w-4 h-4 ${isRefreshing ? 'animate-spin' : ''}`}
             aria-hidden="true"
           />
-          <span>తాజా వివరాలు</span>
+          <span>{isRefreshing ? 'తాజా చేస్తున్నాము...' : 'తాజా వివరాలు'}</span>
         </button>
       </div>
 
-      {(isOffline || pendingSync) && (
+      {isOffline && (
         <p
           role="status"
           className="text-xs md:text-sm font-bold text-amber-950 leading-relaxed border-t border-amber-700/15 pt-2.5"
         >
-          {isOffline
-            ? 'ప్రస్తుతం ఇంటర్నెట్ లేదు. ఫోన్‌లో రాసి ఉంచిన తాజా వివరాలు చూపుతున్నాము — ఇంటర్నెట్ రాగానే వివరాలు కలుస్తాయి.'
-            : 'కొన్ని వివరాలు కలపడం బాకీ ఉంది. పైనున్న "తాజా వివరాలు" బటన్ నొక్కండి.'}
+          ప్రస్తుతం ఇంటర్నెట్ లేదు. ఫోన్‌లో రాసి ఉంచిన తాజా వివరాలు చూపుతున్నాము — ఇంటర్నెట్ రాగానే వివరాలు కలుస్తాయి.
+        </p>
+      )}
+
+      {!isOffline && pendingSync && !isRefreshing && (
+        <p
+          role="status"
+          className="text-xs font-semibold text-[#3D5245] border-t border-green-900/10 pt-2"
+        >
+          తాజా వివరాలు సేవ్ అయ్యాయి — కలపడానికి పైనున్న "తాజా వివరాలు" బటన్ నొక్కండి.
         </p>
       )}
     </section>

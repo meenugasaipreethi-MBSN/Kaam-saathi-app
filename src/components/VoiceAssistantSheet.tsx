@@ -25,6 +25,7 @@ import {
   formatRupees,
   formatRupeesSpoken,
   stopSpeaking,
+  unlockMobileAudio,
 } from '../utils/speechGuidance';
 import {
   answerFinancialVoiceQuestion,
@@ -85,6 +86,7 @@ interface BrowserSpeechRecognitionResult {
 }
 
 interface BrowserSpeechRecognitionEvent {
+  resultIndex?: number;
   results: {
     length: number;
     [index: number]: BrowserSpeechRecognitionResult;
@@ -266,6 +268,8 @@ export function VoiceAssistantSheet({
     useState<SimulatedVoiceScenario | null>(null);
   const [lastQuestionText, setLastQuestionText] = useState<string>('');
   const [isWarningNotice, setIsWarningNotice] = useState<boolean>(false);
+  const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [liveTranscriptPreview, setLiveTranscriptPreview] = useState<string>('');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -276,6 +280,8 @@ export function VoiceAssistantSheet({
   const speechFinalizedRef = useRef<boolean>(false);
   const autoStopTimerRef = useRef<number | null>(null);
   const trailingStopTimerRef = useRef<number | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const levelRafRef = useRef<number | null>(null);
   const recordingPurposeRef = useRef<'record' | 'confirm'>('record');
   const preferBrowserSpeechRef = useRef<boolean>(false);
   const partialIncompleteRecordRef = useRef<Record<string, unknown> | null>(
@@ -293,6 +299,20 @@ export function VoiceAssistantSheet({
       window.clearTimeout(trailingStopTimerRef.current);
       trailingStopTimerRef.current = null;
     }
+    if (levelRafRef.current !== null) {
+      window.cancelAnimationFrame(levelRafRef.current);
+      levelRafRef.current = null;
+    }
+    if (audioContextRef.current) {
+      try {
+        void audioContextRef.current.close();
+      } catch {
+        // Ignore AudioContext close errors
+      }
+      audioContextRef.current = null;
+    }
+    setAudioLevel(0);
+    setLiveTranscriptPreview('');
     if (mediaRecorderRef.current) {
       try {
         if (mediaRecorderRef.current.state !== 'inactive') {
@@ -815,11 +835,14 @@ export function VoiceAssistantSheet({
   const submitRecordedAudio = useCallback(
     async (audioBlob: Blob, mimeType: string, purpose: 'record' | 'confirm') => {
       setStep('processing');
+      const controller = new AbortController();
+      const reqTimer = window.setTimeout(() => controller.abort(), 25000);
       try {
         const audioBase64 = await blobToBase64(audioBlob);
         const response = await fetch('/api/voice/work-from-audio', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             audioBase64,
             mimeType,
@@ -834,32 +857,52 @@ export function VoiceAssistantSheet({
           | (VoiceWorkParseResult & { error?: string })
           | null;
 
+        const speechWin = window as unknown as {
+          SpeechRecognition?: SpeechRecognitionCtor;
+          webkitSpeechRecognition?: SpeechRecognitionCtor;
+        };
+        const hasNativeSpeech = Boolean(
+          speechWin.SpeechRecognition || speechWin.webkitSpeechRecognition
+        );
+
         if (!response.ok || !payload) {
-          if (response.status === 429) {
-            const speechWin = window as unknown as {
-              SpeechRecognition?: SpeechRecognitionCtor;
-              webkitSpeechRecognition?: SpeechRecognitionCtor;
-            };
-            if (speechWin.SpeechRecognition || speechWin.webkitSpeechRecognition) {
-              preferBrowserSpeechRef.current = true;
-            }
+          if (
+            hasNativeSpeech &&
+            (response.status === 429 ||
+              response.status === 502 ||
+              response.status === 503)
+          ) {
+            preferBrowserSpeechRef.current = true;
           }
           setStep(purpose === 'confirm' ? 'confirm' : 'ready');
           speakAndDisplay(
-            payload?.error ||
-              'మీ మాట అర్థం చేసుకోవడంలో సమస్య వచ్చింది. దయచేసి మళ్ళీ చెప్పండి.',
+            hasNativeSpeech && response.status === 429
+              ? 'ఇప్పుడు ఫోన్ మైక్ గుర్తింపుతో మళ్ళీ ప్రయత్నించండి — మైక్ నొక్కి మాట్లాడండి.'
+              : payload?.error ||
+                  'మీ మాట అర్థం చేసుకోవడంలో సమస్య వచ్చింది. దయచేసి మళ్ళీ చెప్పండి.',
             true
           );
           return;
+        }
+
+        // If server STT got zero words from MediaRecorder audio, switch to native phone SpeechRecognition for next tap
+        if (
+          payload.status === 'unclear' &&
+          !payload.transcript &&
+          hasNativeSpeech
+        ) {
+          preferBrowserSpeechRef.current = true;
         }
 
         handleParseResult(payload, purpose);
       } catch {
         setStep(purpose === 'confirm' ? 'confirm' : 'ready');
         speakAndDisplay(
-          'ఇంటర్నెట్ లేదా వాయిస్ సేవలో సమస్య ఉంది. దయచేసి మళ్ళీ ప్రయత్నించండి.',
+          'మాటలు పంపడంలో చిన్న ఆలస్యం జరిగింది. దయచేసి మైక్ నొక్కి మళ్ళీ చెప్పండి.',
           true
         );
+      } finally {
+        window.clearTimeout(reqTimer);
       }
     },
     [handleParseResult, mode, getExistingRecordForRequest, speakAndDisplay]
@@ -868,10 +911,13 @@ export function VoiceAssistantSheet({
   const submitTranscriptText = useCallback(
     async (transcript: string, purpose: 'record' | 'confirm') => {
       setStep('processing');
+      const controller = new AbortController();
+      const reqTimer = window.setTimeout(() => controller.abort(), 20000);
       try {
         const response = await fetch('/api/voice/parse-work', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             transcript,
             todayIso: getLocalTodayIso(),
@@ -899,15 +945,18 @@ export function VoiceAssistantSheet({
       } catch {
         setStep(purpose === 'confirm' ? 'confirm' : 'ready');
         speakAndDisplay(
-          'ఇంటర్నెట్ లేదా వాయిస్ సేవలో సమస్య ఉంది. దయచేసి మళ్ళీ ప్రయత్నించండి.',
+          'మాటలు పంపడంలో చిన్న ఆలస్యం జరిగింది. దయచేసి మళ్ళీ ప్రయత్నించండి.',
           true
         );
+      } finally {
+        window.clearTimeout(reqTimer);
       }
     },
     [handleParseResult, mode, getExistingRecordForRequest, speakAndDisplay]
   );
 
   const stopRecordingAndProcess = useCallback(() => {
+    unlockMobileAudio();
     if (autoStopTimerRef.current !== null) {
       window.clearTimeout(autoStopTimerRef.current);
       autoStopTimerRef.current = null;
@@ -921,7 +970,6 @@ export function VoiceAssistantSheet({
       mediaRecorderRef.current &&
       mediaRecorderRef.current.state !== 'inactive'
     ) {
-      // Wait briefly so the final syllable isn't clipped on tap
       setStep('processing');
       trailingStopTimerRef.current = window.setTimeout(() => {
         trailingStopTimerRef.current = null;
@@ -929,9 +977,14 @@ export function VoiceAssistantSheet({
           mediaRecorderRef.current &&
           mediaRecorderRef.current.state !== 'inactive'
         ) {
+          try {
+            mediaRecorderRef.current.requestData();
+          } catch {
+            // Ignore requestData errors on browsers that don't support it
+          }
           mediaRecorderRef.current.stop();
         }
-      }, 280);
+      }, 260);
       return;
     }
 
@@ -944,12 +997,13 @@ export function VoiceAssistantSheet({
         } catch {
           // Ignore stop errors
         }
-      }, 250);
+      }, 220);
     }
   }, []);
 
   const startVoiceCapture = useCallback(
     async (purpose: 'record' | 'confirm') => {
+      unlockMobileAudio();
       stopSpeaking();
       cleanupRecordingResources();
       setRecordingPurpose(purpose);
@@ -978,10 +1032,52 @@ export function VoiceAssistantSheet({
           }
 
           mediaStreamRef.current = stream;
+
+          // Live microphone volume monitor so mobile workers see active input
+          try {
+            const AudioCtx =
+              window.AudioContext ||
+              (window as unknown as { webkitAudioContext?: typeof AudioContext })
+                .webkitAudioContext;
+            if (AudioCtx) {
+              const ctx = new AudioCtx();
+              audioContextRef.current = ctx;
+              const source = ctx.createMediaStreamSource(stream);
+              const analyser = ctx.createAnalyser();
+              analyser.fftSize = 256;
+              source.connect(analyser);
+              const dataArr = new Uint8Array(analyser.frequencyBinCount);
+              let lastMeterTs = 0;
+              const updateMeter = (ts: number) => {
+                if (ts - lastMeterTs > 75) {
+                  lastMeterTs = ts;
+                  analyser.getByteTimeDomainData(dataArr);
+                  let peak = 0;
+                  for (let i = 0; i < dataArr.length; i += 1) {
+                    const diff = Math.abs(dataArr[i] - 128) / 128;
+                    if (diff > peak) peak = diff;
+                  }
+                  setAudioLevel(Math.min(1, peak * 2.4));
+                }
+                levelRafRef.current = window.requestAnimationFrame(updateMeter);
+              };
+              levelRafRef.current = window.requestAnimationFrame(updateMeter);
+            }
+          } catch {
+            // Optional visual meter; ignore if unsupported
+          }
+
           const mimeType = pickSupportedAudioMimeType();
-          const recorder = mimeType
-            ? new MediaRecorder(stream, { mimeType })
-            : new MediaRecorder(stream);
+          let recorder: MediaRecorder;
+          try {
+            recorder = mimeType
+              ? new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 64000 })
+              : new MediaRecorder(stream, { audioBitsPerSecond: 64000 });
+          } catch {
+            recorder = mimeType
+              ? new MediaRecorder(stream, { mimeType })
+              : new MediaRecorder(stream);
+          }
 
           audioChunksRef.current = [];
           recordingStartTimeRef.current = Date.now();
@@ -1000,8 +1096,8 @@ export function VoiceAssistantSheet({
             });
             cleanupRecordingResources();
 
-            // Accept fast speech and crisp short confirmations (>=180ms, >=250 bytes)
-            if (elapsedMs < 180 || blob.size < 250) {
+            // Accept fast speech and crisp short confirmations (>=180ms, >=200 bytes)
+            if (elapsedMs < 180 || blob.size < 200) {
               setStep(purpose === 'confirm' ? 'confirm' : 'ready');
               speakAndDisplay(
                 pickNonRepeatingUnclearPrompt(
@@ -1016,7 +1112,6 @@ export function VoiceAssistantSheet({
           };
 
           mediaRecorderRef.current = recorder;
-          // Flush frames every 250ms so beginning/end audio is preserved cleanly
           recorder.start(250);
           setStep('recording');
 
@@ -1038,23 +1133,57 @@ export function VoiceAssistantSheet({
 
       if (RecognitionCtor) {
         try {
+          const isMobileDevice =
+            typeof navigator !== 'undefined' &&
+            /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
           const rec = new RecognitionCtor();
           rec.lang = 'te-IN';
-          rec.continuous = true;
+          // Android Chrome duplicates phrases with continuous=true; single-utterance mode is rock-solid on mobile
+          rec.continuous = !isMobileDevice;
           rec.interimResults = true;
           rec.maxAlternatives = 1;
           speechTranscriptAccRef.current = '';
           speechFinalizedRef.current = false;
+          const finalizedChunks: string[] = [];
 
           rec.onresult = (event) => {
-            const parts: string[] = [];
-            for (let i = 0; i < event.results.length; i += 1) {
-              const seg = event.results[i]?.[0]?.transcript?.trim();
-              if (seg) parts.push(seg);
+            let interim = '';
+            const startIdx =
+              typeof event.resultIndex === 'number' ? event.resultIndex : 0;
+
+            if (isMobileDevice) {
+              const latestSegs: string[] = [];
+              for (let i = 0; i < event.results.length; i += 1) {
+                const seg = event.results[i]?.[0]?.transcript?.trim();
+                if (seg) latestSegs.push(seg);
+              }
+              const combined = latestSegs[latestSegs.length - 1] || '';
+              if (combined) {
+                speechTranscriptAccRef.current = combined;
+                setLiveTranscriptPreview(combined);
+              }
+              return;
             }
-            const combined = parts.join(' ').trim();
+
+            for (let i = startIdx; i < event.results.length; i += 1) {
+              const res = event.results[i];
+              const seg = res?.[0]?.transcript?.trim();
+              if (!seg) continue;
+              if (res.isFinal) {
+                if (finalizedChunks[finalizedChunks.length - 1] !== seg) {
+                  finalizedChunks.push(seg);
+                }
+              } else {
+                interim = seg;
+              }
+            }
+            const combined = [...finalizedChunks, interim]
+              .filter(Boolean)
+              .join(' ')
+              .trim();
             if (combined) {
               speechTranscriptAccRef.current = combined;
+              setLiveTranscriptPreview(combined);
             }
           };
 
@@ -1070,11 +1199,19 @@ export function VoiceAssistantSheet({
               void submitTranscriptText(acc, purpose);
               return;
             }
+            if (
+              ev?.error === 'not-allowed' ||
+              ev?.error === 'service-not-allowed'
+            ) {
+              setStep(purpose === 'confirm' ? 'confirm' : 'ready');
+              speakAndDisplay(
+                'ఫోన్ సెట్టింగ్స్‌లో మైక్రోఫోన్ అనుమతి ఆన్ చేసి మళ్ళీ ప్రయత్నించండి.',
+                true
+              );
+              return;
+            }
             setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-            speakAndDisplay(
-              'మైక్రోఫోన్ అనుమతి ఇవ్వండి లేదా మైక్ నొక్కి మళ్ళీ మాట్లాడండి.',
-              true
-            );
+            speakAndDisplay(pickNonRepeatingUnclearPrompt(), true);
           };
 
           rec.onend = () => {
@@ -1225,7 +1362,7 @@ export function VoiceAssistantSheet({
       aria-labelledby="voice-sheet-title"
       className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/50 backdrop-blur-sm p-0 md:p-6"
     >
-      <div className="w-full md:max-w-xl bg-white rounded-t-3xl md:rounded-3xl border border-green-900/15 shadow-2xl max-h-[92vh] overflow-y-auto">
+      <div className="w-full md:max-w-xl bg-white rounded-t-3xl md:rounded-3xl border border-green-900/15 shadow-2xl max-h-[92dvh] overflow-y-auto overscroll-contain pb-[env(safe-area-inset-bottom)]">
         <div className="md:hidden w-12 h-1.5 bg-green-900/20 rounded-full mx-auto mt-3" />
 
         <div className="px-5 pt-4 pb-3 border-b border-green-900/10 flex items-center justify-between gap-3">
@@ -1276,7 +1413,10 @@ export function VoiceAssistantSheet({
                 </span>
                 <button
                   type="button"
-                  onClick={() => onSpeak(assistantReplyText)}
+                  onClick={() => {
+                    unlockMobileAudio();
+                    onSpeak(assistantReplyText);
+                  }}
                   className="min-h-[36px] px-3 rounded-lg bg-white text-green-900 border border-green-800/20 text-xs font-bold flex items-center gap-1.5"
                 >
                   <Volume2
@@ -1292,7 +1432,7 @@ export function VoiceAssistantSheet({
             </div>
           )}
 
-          {heardTranscript && step !== 'ready' && (
+          {heardTranscript && step !== 'recording' && step !== 'processing' && (
             <div className="bg-[#F7FAF7] border border-green-900/12 rounded-2xl p-3.5">
               <p className="text-xs font-bold text-[#4B6153]">
                 మీరు చెప్పిన మాట:
@@ -1373,25 +1513,36 @@ export function VoiceAssistantSheet({
           {step === 'recording' && (
             <div className="bg-green-50 border-2 border-green-700/35 rounded-3xl p-7 text-center space-y-5">
               <div
-                className="flex items-center justify-center gap-1.5 h-10"
+                className="flex items-end justify-center gap-1.5 h-12"
                 aria-hidden="true"
               >
-                <span className="w-2 h-5 bg-green-600 rounded-full animate-pulse" />
-                <span className="w-2 h-9 bg-green-700 rounded-full animate-pulse" />
-                <span className="w-2 h-6 bg-green-600 rounded-full animate-pulse" />
-                <span className="w-2 h-10 bg-green-700 rounded-full animate-pulse" />
-                <span className="w-2 h-5 bg-green-600 rounded-full animate-pulse" />
+                {[0.55, 0.95, 0.7, 1, 0.6].map((scale, idx) => {
+                  const pct = Math.max(22, Math.round((0.25 + audioLevel * scale) * 100));
+                  return (
+                    <span
+                      key={idx}
+                      className="w-2.5 bg-green-700 rounded-full transition-[height] duration-75"
+                      style={{ height: `${Math.min(100, pct)}%` }}
+                    />
+                  );
+                })}
               </div>
 
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <p className="text-xl font-bold text-green-900">
                   {recordingPurpose === 'confirm'
                     ? "'అవును', 'కాదు', లేదా 'రద్దు చేయి' అని చెప్పండి..."
                     : 'వింటున్నాను... మీ సహజమైన మాటల్లో చెప్పండి'}
                 </p>
-                <p className="text-sm font-medium text-[#3D5245]">
-                  చెప్పడం అయిపోగానే కింద ఉన్న ఆపండి బటన్ నొక్కండి
-                </p>
+                {liveTranscriptPreview ? (
+                  <p className="text-sm font-bold text-green-950 bg-white/80 border border-green-700/20 rounded-xl px-3 py-2">
+                    "{liveTranscriptPreview}"
+                  </p>
+                ) : (
+                  <p className="text-sm font-medium text-[#3D5245]">
+                    చెప్పడం అయిపోగానే కింద ఉన్న ఆపండి బటన్ నొక్కండి
+                  </p>
+                )}
               </div>
 
               <button

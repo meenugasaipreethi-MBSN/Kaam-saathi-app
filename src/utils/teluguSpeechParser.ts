@@ -306,19 +306,34 @@ export function fallbackExtractTeluguTranscript(params: {
     return { intent: 'question', questionKind: 'pending_balance' };
   }
 
-  const empBeforeMarker = cleaned.match(/([^\s]+)\s+(?:గారు|గారి|దగ్గర|నుండి)/u);
+  const empBeforeMarker = cleaned.match(/([^\s]+)\s+(?:గారు|గారి|దగ్గర|నుండి|కు)/u);
   const empAtStart = cleaned.match(
-    /^([^\s]+)\s+(?:ఈరోజు|ఇయ్యాల|ఇవాళ|నిన్న|మొన్న|నాకు|ఇంకా|పూర్తి)/u
+    /^([^\s]+)\s+(?:ఈరోజు|ఇయ్యాల|ఇవాళ|నిన్న|మొన్న|నాకు|ఇంకా|పూర్తి|\d+|ఆరొంద|ఐదొంద|మూడొంద|నాలుగొంద|రెండొంద|ఏడొంద|వంద|వెయ్యి|వేలు)/u
+  );
+  const empAfterDate = cleaned.match(
+    /(?:ఈరోజు|ఇయ్యాల|ఇవాళ|నిన్న|మొన్న)\s+([^\s]+)\s+(?:\d+|ఆరొంద|ఐదొంద|మూడొంద|నాలుగొంద|రెండొంద|ఏడొంద|వంద|వెయ్యి|వేలు|దగ్గర|ఇచ్చ|పంప|వేశ)/u
   );
   const rawEmpCandidate =
     (empBeforeMarker?.[1] && !IGNORED_EMPLOYER_TOKENS.has(empBeforeMarker[1])
       ? empBeforeMarker[1]
       : '') ||
+    (empAfterDate?.[1] && !IGNORED_EMPLOYER_TOKENS.has(empAfterDate[1])
+      ? empAfterDate[1]
+      : '') ||
     (empAtStart?.[1] && !IGNORED_EMPLOYER_TOKENS.has(empAtStart[1])
       ? empAtStart[1]
       : '');
+  const singleWordFollowUpEmp =
+    existingRecord &&
+    !existingRecord.employerName &&
+    !parsedNum &&
+    cleaned.split(/\s+/).length <= 2 &&
+    !IGNORED_EMPLOYER_TOKENS.has(cleaned.split(/\s+/)[0])
+      ? cleaned.split(/\s+/)[0]
+      : '';
   const guessedEmp =
     rawEmpCandidate ||
+    singleWordFollowUpEmp ||
     (typeof existingRecord?.employerName === 'string'
       ? existingRecord.employerName
       : '');
@@ -351,15 +366,32 @@ export function fallbackExtractTeluguTranscript(params: {
           ? existingRecord.isoDate
           : '';
 
+  const existingIntent =
+    typeof existingRecord?.intent === 'string' ? existingRecord.intent : '';
+
   const isPayment =
     mode === 'add_payment' ||
     mode === 'correct_payment' ||
+    existingIntent === 'payment_record' ||
     cleaned.includes('అడ్వాన్స్') ||
+    cleaned.includes('అడ్వాన్సు') ||
     cleaned.includes('బయానా') ||
     cleaned.includes('ఇచ్చాడు') ||
+    cleaned.includes('ఇచ్చింది') ||
     cleaned.includes('ఇచ్చిండు') ||
     cleaned.includes('ఇచ్చారు') ||
+    cleaned.includes('ఇచ్చినారు') ||
     cleaned.includes('ఇచ్చేశాడు') ||
+    cleaned.includes('ఇచ్చేసింది') ||
+    cleaned.includes('ఇచ్చా') ||
+    cleaned.includes('పంపారు') ||
+    cleaned.includes('పంపిండు') ||
+    cleaned.includes('పంపించింది') ||
+    cleaned.includes('వేసాడు') ||
+    cleaned.includes('వేశాడు') ||
+    cleaned.includes('వేశారు') ||
+    cleaned.includes('ఫోన్ పే') ||
+    cleaned.includes('గూగుల్ పే') ||
     cleaned.includes('తీసుకున్నాను') ||
     cleaned.includes('తీసుకున్నా') ||
     cleaned.includes('చెల్లింపు');
@@ -367,6 +399,7 @@ export function fallbackExtractTeluguTranscript(params: {
   if (isPayment) {
     const paymentType: ParsedPaymentType =
       cleaned.includes('అడ్వాన్స్') ||
+      cleaned.includes('అడ్వాన్సు') ||
       cleaned.includes('బయానా') ||
       cleaned.includes('ముందుగా')
         ? 'advance'
@@ -391,6 +424,7 @@ export function fallbackExtractTeluguTranscript(params: {
   if (
     mode === 'add_wage' ||
     mode === 'correct_wage' ||
+    existingIntent === 'wage_record' ||
     (cleaned.includes('కూలి') &&
       (cleaned.includes('రావాలి') || cleaned.includes('ఇవ్వాలి')))
   ) {
@@ -405,14 +439,29 @@ export function fallbackExtractTeluguTranscript(params: {
     };
   }
 
+  const hasWorkCue =
+    cleaned.includes('పని') ||
+    cleaned.includes('చేసా') ||
+    cleaned.includes('చేసిన') ||
+    cleaned.includes('చేశా') ||
+    cleaned.includes('వెళ్ళ') ||
+    cleaned.includes('కూలి') ||
+    cleaned.includes('కోత') ||
+    cleaned.includes('కలుపు') ||
+    cleaned.includes('నాటు') ||
+    cleaned.includes('తాపీ') ||
+    cleaned.includes('మట్టి');
+
   if (
     mode === 'add_work' ||
     mode === 'correct_work' ||
-    cleaned.includes('పని చేశా') ||
-    cleaned.includes('పనిచేసా') ||
-    cleaned.includes('పని చేశ') ||
-    cleaned.includes('కూలి') ||
-    (existingRecord !== null && parsedNum > 0)
+    existingIntent === 'work_record' ||
+    hasWorkCue ||
+    hasToday ||
+    hasYesterday ||
+    hasDayBefore ||
+    Boolean(rawEmpCandidate) ||
+    parsedNum > 0
   ) {
     const locMatch = cleaned.match(/([^\s]+)లో\s/u);
     const guessedVillage =

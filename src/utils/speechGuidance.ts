@@ -322,6 +322,42 @@ function speakWithBrowserTeluguOnly(
   }
 }
 
+let sharedAudioEl: HTMLAudioElement | null = null;
+let mobileAudioUnlocked = false;
+
+export function unlockMobileAudio(): void {
+  if (typeof window === 'undefined' || mobileAudioUnlocked) {
+    return;
+  }
+  try {
+    if (!sharedAudioEl) {
+      sharedAudioEl = new Audio();
+      sharedAudioEl.preload = 'auto';
+    }
+    // Silent 1-frame WAV unlock for iOS Safari / Android Chrome gesture policy
+    sharedAudioEl.src =
+      'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+    sharedAudioEl.muted = true;
+    const p = sharedAudioEl.play();
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (sharedAudioEl) {
+          sharedAudioEl.pause();
+          sharedAudioEl.currentTime = 0;
+          sharedAudioEl.muted = false;
+        }
+        mobileAudioUnlocked = true;
+      }).catch(() => {
+        if (sharedAudioEl) {
+          sharedAudioEl.muted = false;
+        }
+      });
+    }
+  } catch {
+    // Ignore audio unlock errors
+  }
+}
+
 async function playAudioDataUrl(
   dataUrl: string,
   requestId: number
@@ -330,7 +366,12 @@ async function playAudioDataUrl(
     return false;
   }
   try {
-    const audio = new Audio(dataUrl);
+    const audio = sharedAudioEl ?? new Audio();
+    sharedAudioEl = audio;
+    audio.muted = false;
+    audio.pause();
+    audio.src = dataUrl;
+    audio.currentTime = 0;
     currentAudio = audio;
     await audio.play();
     return true;

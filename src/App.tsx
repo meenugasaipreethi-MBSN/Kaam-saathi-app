@@ -40,8 +40,39 @@ import {
   formatRupeesSpoken,
   speakTelugu,
   stopSpeaking,
+  unlockMobileAudio,
 } from './utils/speechGuidance';
 import { computeLedgerSummary } from './utils/wageLedger';
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
+async function checkServerReachable(): Promise<boolean> {
+  try {
+    const res = await fetchWithTimeout(
+      '/api/health',
+      { method: 'GET', cache: 'no-store' },
+      3500
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
 
 export default function App() {
   const initialSaved = useRef(loadSavedState()).current;
@@ -63,9 +94,7 @@ export default function App() {
   const [pendingSync, setPendingSync] = useState<boolean>(
     initialSaved.pendingSync
   );
-  const [isOffline, setIsOffline] = useState<boolean>(
-    typeof navigator !== 'undefined' ? !navigator.onLine : false
-  );
+  const [isOffline, setIsOffline] = useState<boolean>(false);
   const [isRefreshing, setIsRefreshing] = useState<boolean>(false);
 
   const [voiceSheetOpen, setVoiceSheetOpen] = useState(false);
@@ -155,55 +184,43 @@ export default function App() {
       options: { announce?: boolean } = {}
     ) => {
       const announce = Boolean(options.announce);
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setIsOffline(true);
-        setPendingSync(true);
-        const savedLocal = loadSavedState();
-        setWorkRecords((prev) =>
-          mergeWorkRecords(prev, savedLocal.workRecords, nextProfile.workerId)
-        );
-        setWageRecords((prev) =>
-          mergeWageRecords(prev, savedLocal.wageRecords, nextProfile.workerId)
-        );
-        setPaymentRecords((prev) =>
-          mergePaymentRecords(
-            prev,
-            savedLocal.paymentRecords,
-            nextProfile.workerId
-          )
-        );
-        if (announce) {
-          handleSpeak(
-            'ప్రస్తుతం ఇంటర్నెట్ లేదు. ఫోన్‌లో రాసి ఉంచిన తాజా వివరాలు చూపుతున్నాము.'
-          );
-        }
-        return;
-      }
-
       setIsRefreshing(true);
-      try {
-        const response = await fetch('/api/records/sync', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            workRecords: nextWork,
-            wageRecords: nextWages,
-            paymentRecords: nextPayments,
-            profile: nextProfile,
-          }),
-        });
 
+      const attemptSync = async () => {
+        const response = await fetchWithTimeout(
+          '/api/records/sync',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              workRecords: nextWork,
+              wageRecords: nextWages,
+              paymentRecords: nextPayments,
+              profile: nextProfile,
+            }),
+          },
+          7000
+        );
         if (!response.ok) {
-          throw new Error('Sync request failed');
+          throw new Error(`Sync status ${response.status}`);
         }
-
-        const data = (await response.json()) as {
+        return (await response.json()) as {
           workRecords?: WorkRecord[];
           wageRecords?: WageRecord[];
           paymentRecords?: PaymentRecord[];
           profile?: WorkerProfile;
           serverTimestamp?: string;
         };
+      };
+
+      try {
+        let data;
+        try {
+          data = await attemptSync();
+        } catch {
+          await new Promise((r) => window.setTimeout(r, 400));
+          data = await attemptSync();
+        }
 
         const mergedWork = mergeWorkRecords(
           nextWork,
@@ -239,12 +256,37 @@ export default function App() {
           handleSpeak('తాజా వివరాలు చూపుతున్నాము. అన్ని లెక్కలు సరిగ్గా ఉన్నాయి.');
         }
       } catch {
-        setIsOffline(typeof navigator !== 'undefined' ? !navigator.onLine : true);
-        setPendingSync(true);
-        if (announce) {
-          handleSpeak(
-            'ఇంటర్నెట్ అందుబాటులో లేదు. ఫోన్‌లో రాసి ఉంచిన తాజా వివరాలు చూపుతున్నాము.'
+        const serverAlive = await checkServerReachable();
+        if (serverAlive) {
+          setIsOffline(false);
+          setPendingSync(true);
+          if (announce) {
+            handleSpeak(
+              'వివరాలు తాజా చేయడంలో చిన్న ఆలస్యం జరిగింది. దయచేసి మళ్ళీ ప్రయత్నించండి.'
+            );
+          }
+        } else {
+          setIsOffline(true);
+          setPendingSync(true);
+          const savedLocal = loadSavedState();
+          setWorkRecords((prev) =>
+            mergeWorkRecords(prev, savedLocal.workRecords, nextProfile.workerId)
           );
+          setWageRecords((prev) =>
+            mergeWageRecords(prev, savedLocal.wageRecords, nextProfile.workerId)
+          );
+          setPaymentRecords((prev) =>
+            mergePaymentRecords(
+              prev,
+              savedLocal.paymentRecords,
+              nextProfile.workerId
+            )
+          );
+          if (announce) {
+            handleSpeak(
+              'ప్రస్తుతం ఇంటర్నెట్ అందుబాటులో లేదు. ఫోన్‌లో రాసి ఉంచిన తాజా వివరాలు చూపుతున్నాము.'
+            );
+          }
         }
       } finally {
         setIsRefreshing(false);
@@ -254,6 +296,7 @@ export default function App() {
   );
 
   const handleRefresh = useCallback(() => {
+    unlockMobileAudio();
     const current = stateRef.current;
     void syncWithServer(
       current.workRecords,
@@ -265,8 +308,9 @@ export default function App() {
   }, [syncWithServer]);
 
   useEffect(() => {
-    const handleOnline = () => {
-      setIsOffline(false);
+    let offlineVerifyTimer: number | null = null;
+
+    const triggerSync = () => {
       const current = stateRef.current;
       void syncWithServer(
         current.workRecords,
@@ -276,27 +320,49 @@ export default function App() {
         { announce: false }
       );
     };
+
+    const handleOnline = () => {
+      if (offlineVerifyTimer !== null) {
+        window.clearTimeout(offlineVerifyTimer);
+        offlineVerifyTimer = null;
+      }
+      setIsOffline(false);
+      triggerSync();
+    };
+
     const handleOffline = () => {
-      setIsOffline(true);
+      // Verify against /api/health before showing offline (prevents false mobile switches)
+      if (offlineVerifyTimer !== null) {
+        window.clearTimeout(offlineVerifyTimer);
+      }
+      offlineVerifyTimer = window.setTimeout(async () => {
+        offlineVerifyTimer = null;
+        const alive = await checkServerReachable();
+        setIsOffline(!alive);
+      }, 900);
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        triggerSync();
+      }
     };
 
     window.addEventListener('online', handleOnline);
     window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', triggerSync);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
 
-    if (navigator.onLine) {
-      const current = stateRef.current;
-      void syncWithServer(
-        current.workRecords,
-        current.wageRecords,
-        current.paymentRecords,
-        current.profile,
-        { announce: false }
-      );
-    }
+    triggerSync();
 
     return () => {
+      if (offlineVerifyTimer !== null) {
+        window.clearTimeout(offlineVerifyTimer);
+      }
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', triggerSync);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     };
   }, [syncWithServer]);
 
