@@ -4,7 +4,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   fallbackExtractTeluguTranscript,
   normalizeTeluguDigits,
@@ -138,7 +138,7 @@ function mergeByIdNonDestructive<
   return Array.from(byId.values());
 }
 
-const TTS_MODELS = ['gemini-2.5-flash-preview-tts'] as const;
+const TTS_MODELS = ['gemini-2.5-flash-preview-tts', 'gemini-3.8-flash-lite-tts'] as const;
 const TTS_CACHE_DIR = '/tmp/kaam-saathi-tts-cache';
 const MAX_MEMORY_TTS_CACHE = 80;
 
@@ -328,6 +328,10 @@ async function generateTeluguSpeechAudio(
         );
         continue;
       }
+      if (isFallbackableError(error)) {
+        modelCooldownUntil.set(model, Date.now() + 10 * 60 * 1000);
+        continue;
+      }
       throw error;
     }
   }
@@ -462,7 +466,13 @@ async function generateWithModelFallback(
     } catch (error: unknown) {
       lastError = error;
       if (isFallbackableError(error)) {
-        modelCooldownUntil.set(model, Date.now() + 3 * 60 * 1000);
+        const errObj = error as { status?: number; message?: string };
+        const isNotFound =
+          errObj?.status === 404 || (errObj?.message || '').includes('404');
+        modelCooldownUntil.set(
+          model,
+          Date.now() + (isNotFound ? 60 * 60 * 1000 : 3 * 60 * 1000)
+        );
         continue;
       }
       throw error;
@@ -485,7 +495,11 @@ function normalizeAudioMimeType(mimeType: string): string {
 
 function cleanTranscribedText(raw: string): string {
   const cleaned = raw.trim().replace(/^["'`]+|["'`]+$/g, '').trim();
-  if (!cleaned || /^[.\-_,!?\s।]+$/.test(cleaned)) {
+  if (
+    !cleaned ||
+    /^[.\-_,!?\s।]+$/.test(cleaned) ||
+    /^\[?(?:silent|silence|inaudible|no\s*speech)\]?$/i.test(cleaned)
+  ) {
     return '';
   }
   return cleaned;
@@ -496,13 +510,18 @@ async function transcribeTeluguAudio(
   mimeType: string
 ): Promise<string> {
   const cleanMimeType = normalizeAudioMimeType(mimeType);
-  const sttModels = ['gemini-2.5-flash'] as const;
+  const sttModels = [
+    'gemini-2.5-flash',
+    'gemini-3.5-transcribe',
+    'gemini-3.1-flash-lite',
+    'gemini-4-hydrogen',
+  ] as const;
 
   const sttPrompt =
-    'Transcribe the spoken Telugu audio faithfully into Telugu script. The speaker may be using a mobile phone microphone in a rural or outdoor setting with background noise, soft volume, fast speech, natural pauses, or Telangana, Rayalaseema, or Coastal Andhra accents (e.g., ఇయ్యాల, ఇవాళ, ఇచ్చిండు, ఇచ్చింది, పైసలు, దినం, ఆరొందలు, మూడొందలు, అడ్వాన్స్). Capture every spoken word from start to end, preserving employer names, village names, dates, work types, and rupee numbers. Transcribe whatever audible speech is present rather than dropping quiet or fast words. Output ONLY the transcript text with no explanation. Return an empty string ONLY if the audio is completely silent.';
+    'Listen carefully to this Telugu voice recording from a worker on a mobile phone (Telangana, Rayalaseema, or Coastal Andhra accents, e.g., ఇయ్యాల, ఇవాళ, ఇచ్చిండు, ఇచ్చింది, పైసలు, దినం, ఆరొందలు, మూడొందలు, అడ్వాన్స్). Transcribe every spoken word faithfully into Telugu script from start to finish, preserving employer names, village names, dates, work types, and rupee numbers. Output ONLY the spoken Telugu words with no explanation. If there is no audible speech at all, output SILENT.';
 
   let lastError: unknown = null;
-  let allQuotaExhausted = true;
+  let gotModelResponse = false;
   const now = Date.now();
 
   for (let i = 0; i < sttModels.length; i += 1) {
@@ -516,47 +535,54 @@ async function transcribeTeluguAudio(
       const response = await withTimeout(
         ai.models.generateContent({
           model,
-          contents: {
-            parts: [
-              {
-                inlineData: {
-                  mimeType: cleanMimeType,
-                  data: audioBase64,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: cleanMimeType,
+                    data: audioBase64,
+                  },
                 },
-              },
-              {
-                text: sttPrompt,
-              },
-            ],
-          },
-          config: {
-            thinkingConfig: { thinkingBudget: 0 },
-          },
+                {
+                  text: sttPrompt,
+                },
+              ],
+            },
+          ],
         }),
         20000,
         model
       );
-      allQuotaExhausted = false;
-      const candidate = cleanTranscribedText(response.text ?? '');
+      gotModelResponse = true;
+      const rawText = response.text ?? '';
+      const candidate = cleanTranscribedText(rawText);
       if (candidate) {
         return candidate;
       }
-      // Empty response from first STT model -> try next model before concluding unclear
+      console.warn(
+        `STT returned empty transcript on ${model} for mime=${cleanMimeType}, bytes=${audioBase64.length}, finishReason=${response.candidates?.[0]?.finishReason ?? 'unknown'}`
+      );
       continue;
     } catch (error: unknown) {
       lastError = error;
-      if (!isQuotaError(error)) {
-        allQuotaExhausted = false;
-      }
+      const errObj = error as { status?: number; message?: string };
+      console.warn(`STT error on ${model} (${cleanMimeType}):`, errObj?.status, errObj?.message ?? error);
       if (isFallbackableError(error)) {
-        modelCooldownUntil.set(model, Date.now() + 3 * 60 * 1000);
+        const isNotFound =
+          errObj?.status === 404 || (errObj?.message || '').includes('404');
+        modelCooldownUntil.set(
+          model,
+          Date.now() + (isNotFound ? 60 * 60 * 1000 : 3 * 60 * 1000)
+        );
         continue;
       }
       throw error;
     }
   }
 
-  if (allQuotaExhausted && lastError) {
+  if (!gotModelResponse && lastError) {
     throw lastError;
   }
 
@@ -570,7 +596,7 @@ async function classifyConfirmationWithGemini(
   if (quick) return quick;
 
   const response = await generateWithModelFallback(
-    ['gemini-2.5-flash'],
+    ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
     (model) => ({
       model,
       contents: `The user was asked in Telugu whether to save their extracted record ("ఈ వివరాలు నమోదు చేయనా?").
@@ -581,7 +607,11 @@ Classify their intent strictly:
 - "cancel": they said రద్దు చేయి / వద్దు / ఆపు / cancel recording
 - "unknown": unclear or unrelated speech.`,
       config: {
-        thinkingConfig: { thinkingBudget: 0 },
+        ...(model === 'gemini-2.5-flash'
+          ? { thinkingConfig: { thinkingBudget: 0 } }
+          : model === 'gemini-4-hydrogen'
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -731,12 +761,16 @@ NEVER guess or invent missing dates, employer names, or rupee amounts! If not sp
   let parsed: FallbackExtractedVoiceJson = {};
   try {
     const response = await generateWithModelFallback(
-      ['gemini-2.5-flash'],
+      ['gemini-2.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
       (model) => ({
         model,
         contents: prompt,
         config: {
-          thinkingConfig: { thinkingBudget: 0 },
+          ...(model === 'gemini-2.5-flash'
+            ? { thinkingConfig: { thinkingBudget: 0 } }
+            : model === 'gemini-4-hydrogen'
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1364,7 +1398,7 @@ app.use(express.json({ limit: '10mb' }));
         return;
       }
       const errObj = error as { status?: number; message?: string };
-      console.warn('Voice work-from-audio error:', errObj?.message ?? error);
+      console.warn('Voice work-from-audio error:', errObj?.status, errObj?.message ?? error);
       res.status(502).json({
         error: 'మీ మాట అర్థం చేసుకోవడంలో సమస్య వచ్చింది. దయచేసి మళ్ళీ చెప్పండి.',
       });

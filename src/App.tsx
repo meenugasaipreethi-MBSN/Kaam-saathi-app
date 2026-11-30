@@ -375,6 +375,7 @@ export default function App() {
         payment?: PaymentRecord | null;
       } = {}
     ) => {
+      unlockMobileAudio();
       setVoiceSheetMode(mode);
       setTargetWorkRecord(targets.work ?? null);
       setTargetWageRecord(targets.wage ?? null);

@@ -266,7 +266,6 @@ export function VoiceAssistantSheet({
     useState<SimulatedVoiceScenario | null>(null);
   const [lastQuestionText, setLastQuestionText] = useState<string>('');
   const [isWarningNotice, setIsWarningNotice] = useState<boolean>(false);
-  const [audioLevel, setAudioLevel] = useState<number>(0);
   const [liveTranscriptPreview, setLiveTranscriptPreview] = useState<string>('');
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -277,8 +276,6 @@ export function VoiceAssistantSheet({
   const speechTranscriptAccRef = useRef<string>('');
   const speechFinalizedRef = useRef<boolean>(false);
   const trailingStopTimerRef = useRef<number | null>(null);
-  const audioContextRef = useRef<AudioContext | null>(null);
-  const levelRafRef = useRef<number | null>(null);
   const recordingPurposeRef = useRef<'record' | 'confirm'>('record');
   const isStartingCaptureRef = useRef<boolean>(false);
   const partialIncompleteRecordRef = useRef<Record<string, unknown> | null>(
@@ -292,19 +289,6 @@ export function VoiceAssistantSheet({
       window.clearTimeout(trailingStopTimerRef.current);
       trailingStopTimerRef.current = null;
     }
-    if (levelRafRef.current !== null) {
-      window.cancelAnimationFrame(levelRafRef.current);
-      levelRafRef.current = null;
-    }
-    if (audioContextRef.current) {
-      try {
-        void audioContextRef.current.close();
-      } catch {
-        // Ignore AudioContext close errors
-      }
-      audioContextRef.current = null;
-    }
-    setAudioLevel(0);
     setLiveTranscriptPreview('');
     if (mediaRecorderRef.current) {
       try {
@@ -340,19 +324,6 @@ export function VoiceAssistantSheet({
 
   const releaseMicTracks = useCallback(async () => {
     let hadActiveHardware = false;
-    if (levelRafRef.current !== null) {
-      window.cancelAnimationFrame(levelRafRef.current);
-      levelRafRef.current = null;
-    }
-    if (audioContextRef.current) {
-      hadActiveHardware = true;
-      try {
-        await audioContextRef.current.close();
-      } catch {
-        // Ignore AudioContext close errors
-      }
-      audioContextRef.current = null;
-    }
     if (mediaStreamRef.current) {
       hadActiveHardware = true;
       mediaStreamRef.current.getTracks().forEach((track) => {
@@ -498,8 +469,8 @@ export function VoiceAssistantSheet({
 
   const handleParseResult = useCallback(
     (result: VoiceWorkParseResult, purpose: 'record' | 'confirm') => {
-      if (result.transcript) {
-        setHeardTranscript(result.transcript);
+      if (result.transcript && result.transcript.trim()) {
+        setHeardTranscript(result.transcript.trim());
       }
 
       if (purpose === 'confirm') {
@@ -565,18 +536,14 @@ export function VoiceAssistantSheet({
 
       if (result.status === 'unclear') {
         const hasCapturedSpeech = Boolean(result.transcript?.trim());
-        if (!hasCapturedSpeech) {
-          showGentleRetryPrompt(
-            'మీ మాట ఇంకా వినిపించలేదు. మైక్ నొక్కి మీ సహజమైన గొంతుతో మళ్ళీ చెప్పండి.',
-            'ready'
-          );
-          return;
-        }
-        setStep('ready');
-        speakAndDisplay(
-          pickNonRepeatingUnclearPrompt(result.clarificationPromptTelugu),
-          true
-        );
+        const retryMsg = hasCapturedSpeech
+          ? pickNonRepeatingUnclearPrompt(
+              'మీరు చెప్పిన మాటలోని పని, యజమాని పేరు లేదా కూలి వివరాలు స్పష్టంగా గుర్తించలేకపోయాము. మైక్ నొక్కి మళ్ళీ చెప్పండి.'
+            )
+          : pickNonRepeatingUnclearPrompt(
+              'మీ మాట ఇంకా వినిపించలేదు. మైక్ నొక్కి మీ సహజమైన గొంతుతో మళ్ళీ చెప్పండి.'
+            );
+        showGentleRetryPrompt(retryMsg, 'ready');
         return;
       }
 
@@ -877,11 +844,21 @@ export function VoiceAssistantSheet({
 
   const submitRecordedAudio = useCallback(
     async (audioBlob: Blob, mimeType: string, purpose: 'record' | 'confirm') => {
+      const retryStep: 'ready' | 'confirm' =
+        purpose === 'confirm' ? 'confirm' : 'ready';
       setStep('processing');
       const controller = new AbortController();
       const reqTimer = window.setTimeout(() => controller.abort(), 25000);
       try {
         const audioBase64 = await blobToBase64(audioBlob);
+        if (!audioBase64) {
+          showGentleRetryPrompt(
+            'మాట ఇంకా రికార్డ్ కాలేదు. మైక్ నొక్కి మాట్లాడిన తర్వాత "మాట్లాడటం అయింది" బటన్ నొక్కండి.',
+            retryStep
+          );
+          return;
+        }
+
         const response = await fetch('/api/voice/work-from-audio', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -901,27 +878,32 @@ export function VoiceAssistantSheet({
           | null;
 
         if (!response.ok || !payload) {
-          setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-          speakAndDisplay(
-            payload?.error ||
-              'మీ మాట అర్థం చేసుకోవడంలో సమస్య వచ్చింది. దయచేసి మళ్ళీ చెప్పండి.',
-            true
+          showGentleRetryPrompt(
+            pickNonRepeatingUnclearPrompt(payload?.error),
+            retryStep
           );
           return;
         }
 
         handleParseResult(payload, purpose);
       } catch {
-        setStep(purpose === 'confirm' ? 'confirm' : 'ready');
-        speakAndDisplay(
-          'మాటలు పంపడంలో చిన్న ఆలస్యం జరిగింది. దయచేసి మైక్ నొక్కి మళ్ళీ చెప్పండి.',
-          true
+        showGentleRetryPrompt(
+          pickNonRepeatingUnclearPrompt(
+            'మాటలు పంపడంలో చిన్న ఆలస్యం జరిగింది. దయచేసి మైక్ నొక్కి మళ్ళీ చెప్పండి.'
+          ),
+          retryStep
         );
       } finally {
         window.clearTimeout(reqTimer);
       }
     },
-    [handleParseResult, mode, getExistingRecordForRequest, speakAndDisplay]
+    [
+      handleParseResult,
+      mode,
+      getExistingRecordForRequest,
+      pickNonRepeatingUnclearPrompt,
+      showGentleRetryPrompt,
+    ]
   );
 
   const submitTranscriptText = useCallback(
@@ -972,8 +954,6 @@ export function VoiceAssistantSheet({
   );
 
   const stopRecordingAndProcess = useCallback(() => {
-    unlockMobileAudio();
-
     if (trailingStopTimerRef.current !== null) {
       return;
     }
@@ -990,6 +970,16 @@ export function VoiceAssistantSheet({
           mediaRecorderRef.current.state !== 'inactive'
         ) {
           try {
+            if (
+              typeof mediaRecorderRef.current.requestData === 'function' &&
+              !mediaRecorderRef.current.mimeType.toLowerCase().includes('mp4')
+            ) {
+              mediaRecorderRef.current.requestData();
+            }
+          } catch {
+            // Ignore requestData errors on browsers that don't support it
+          }
+          try {
             mediaRecorderRef.current.stop();
           } catch {
             cleanupRecordingResources();
@@ -999,7 +989,7 @@ export function VoiceAssistantSheet({
             );
           }
         }
-      }, 240);
+      }, 200);
       return;
     }
 
@@ -1026,6 +1016,7 @@ export function VoiceAssistantSheet({
       try {
         stopSpeaking();
         cleanupRecordingResources();
+        setHeardTranscript('');
         setRecordingPurpose(purpose);
         recordingPurposeRef.current = purpose;
         setIsWarningNotice(false);
@@ -1049,7 +1040,6 @@ export function VoiceAssistantSheet({
                   echoCancellation: true,
                   noiseSuppression: true,
                   autoGainControl: true,
-                  channelCount: 1,
                 },
               });
             } catch (constraintErr: unknown) {
@@ -1096,7 +1086,6 @@ export function VoiceAssistantSheet({
             };
 
             recorder.onstop = () => {
-              const elapsedMs = Date.now() - recordingStartTimeRef.current;
               const rawMime =
                 recorder.mimeType ||
                 mimeType ||
@@ -1114,8 +1103,7 @@ export function VoiceAssistantSheet({
               );
               cleanupRecordingResources();
 
-              // Empty or accidental instant tap: stay open cleanly with gentle retry prompt (no error TTS)
-              if (elapsedMs < 200 || blob.size < 200) {
+              if (blob.size === 0) {
                 showGentleRetryPrompt(
                   'మాట ఇంకా రికార్డ్ కాలేదు. మైక్ నొక్కి మాట్లాడిన తర్వాత "మాట్లాడటం అయింది" బటన్ నొక్కండి.',
                   retryStep
@@ -1127,46 +1115,17 @@ export function VoiceAssistantSheet({
             };
 
             mediaRecorderRef.current = recorder;
-            recorder.start();
-            setStep('recording');
-
-            // Attach optional live volume meter after recorder starts cleanly
-            try {
-              const AudioCtx =
-                window.AudioContext ||
-                (
-                  window as unknown as {
-                    webkitAudioContext?: typeof AudioContext;
-                  }
-                ).webkitAudioContext;
-              if (AudioCtx) {
-                const ctx = new AudioCtx();
-                audioContextRef.current = ctx;
-                const source = ctx.createMediaStreamSource(stream);
-                const analyser = ctx.createAnalyser();
-                analyser.fftSize = 256;
-                source.connect(analyser);
-                const dataArr = new Uint8Array(analyser.frequencyBinCount);
-                let lastMeterTs = 0;
-                const updateMeter = (ts: number) => {
-                  if (ts - lastMeterTs > 75) {
-                    lastMeterTs = ts;
-                    analyser.getByteTimeDomainData(dataArr);
-                    let peak = 0;
-                    for (let i = 0; i < dataArr.length; i += 1) {
-                      const diff = Math.abs(dataArr[i] - 128) / 128;
-                      if (diff > peak) peak = diff;
-                    }
-                    setAudioLevel(Math.min(1, peak * 2.4));
-                  }
-                  levelRafRef.current = window.requestAnimationFrame(updateMeter);
-                };
-                levelRafRef.current = window.requestAnimationFrame(updateMeter);
+            const activeMime = (recorder.mimeType || mimeType || '').toLowerCase();
+            if (activeMime.includes('mp4')) {
+              recorder.start();
+            } else {
+              try {
+                recorder.start(500);
+              } catch {
+                recorder.start();
               }
-            } catch {
-              // Optional visual meter; ignore if unsupported
             }
-
+            setStep('recording');
             return;
           } catch (captureErr: unknown) {
             await releaseMicTracks();
@@ -1585,16 +1544,16 @@ export function VoiceAssistantSheet({
                 className="flex items-end justify-center gap-1.5 h-12"
                 aria-hidden="true"
               >
-                {[0.55, 0.95, 0.7, 1, 0.6].map((scale, idx) => {
-                  const pct = Math.max(22, Math.round((0.25 + audioLevel * scale) * 100));
-                  return (
-                    <span
-                      key={idx}
-                      className="w-2.5 bg-green-700 rounded-full transition-[height] duration-75"
-                      style={{ height: `${Math.min(100, pct)}%` }}
-                    />
-                  );
-                })}
+                {[45, 85, 65, 95, 55].map((pct, idx) => (
+                  <span
+                    key={idx}
+                    className="w-2.5 bg-green-700 rounded-full animate-pulse"
+                    style={{
+                      height: `${pct}%`,
+                      animationDelay: `${idx * 120}ms`,
+                    }}
+                  />
+                ))}
               </div>
 
               <div className="space-y-1.5">
